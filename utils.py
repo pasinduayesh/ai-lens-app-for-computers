@@ -252,7 +252,7 @@ def get_ranked_ollama_models(client: Any, require_vision: bool = True) -> List[s
     Lists installed Ollama models and ranks them from best to fallback:
     1. Vision capability match (when require_vision=True)
     2. Local models before cloud models (avoids 402 credit exhaustion)
-    3. Preferred model family (gemma4 > gemma3 > qwen > llama > others)
+    3. Preferred reliable model family (gemma3 > qwen-vl/llama-vision > gemma4 > others)
     4. Larger model size (higher capability) first
     """
     models_data = client.list()
@@ -272,24 +272,27 @@ def get_ranked_ollama_models(client: Any, require_vision: bool = True) -> List[s
 
         lowered = name.lower()
         has_vision = ("vision" in caps) or (
-            not caps and any(k in lowered for k in ("gemma4", "gemma3", "vision", "-vl", "vl:", "llava", "minicpm-v"))
+            not caps and any(k in lowered for k in ("gemma3", "gemma4", "vision", "-vl", "vl:", "llava", "minicpm-v"))
         )
         is_cloud = is_cloud_ollama_model(name, size)
 
-        if "gemma4" in lowered:
+        if "gemma3" in lowered:
             family_rank = 0
-        elif "gemma3" in lowered:
-            family_rank = 1
         elif "qwen3" in lowered or "qwen2.5" in lowered:
-            family_rank = 2
+            family_rank = 1
         elif "llama4" in lowered or "llama3" in lowered:
+            family_rank = 2
+        elif "llava" in lowered or "minicpm" in lowered:
             family_rank = 3
+        elif "gemma4" in lowered:
+            # Local gemma4 quantized builds can misread wide PNG screenshots; keep as fallback after gemma3
+            family_rank = 4 if require_vision else 1
         elif "gemma" in lowered:
-            family_rank = 4
-        elif "phi" in lowered or "mistral" in lowered:
             family_rank = 5
-        else:
+        elif "phi" in lowered or "mistral" in lowered:
             family_rank = 6
+        else:
+            family_rank = 7
 
         vision_penalty = 0 if (not require_vision or has_vision) else 1
         cloud_penalty = 1 if is_cloud else 0
