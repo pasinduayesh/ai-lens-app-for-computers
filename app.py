@@ -1,3 +1,4 @@
+import ctypes
 import os
 import sys
 import time
@@ -5,13 +6,65 @@ import urllib.parse
 import webbrowser
 from typing import List, Dict, Any, Optional
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QPoint
+from PyQt6.QtCore import Qt, QCoreApplication, QThread, pyqtSignal, QSize, QPoint
 from PyQt6.QtGui import QIcon, QPixmap, QImage, QGuiApplication, QMouseEvent
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
     QGridLayout, QPushButton, QLabel, QTextEdit, QPlainTextEdit, 
     QFrame, QProgressBar, QSizePolicy, QDialog, QMessageBox
 )
+
+SINGLE_INSTANCE_KEY = "ScreenLensAI_SingleInstance_Server"
+SINGLE_INSTANCE_MUTEX = "Local\\ScreenLensAI_SingleInstance_Mutex"
+_SINGLE_INSTANCE_HANDLE: Optional[int] = None
+
+
+def _notify_running_instance() -> None:
+    """Signals the active ScreenLens AI instance to bring its window to the front."""
+    try:
+        temp_app = QCoreApplication.instance() or QCoreApplication(sys.argv)
+        socket = QLocalSocket(temp_app)
+        socket.connectToServer(SINGLE_INSTANCE_KEY)
+        if socket.waitForConnected(400):
+            socket.write(b"SHOW")
+            socket.waitForBytesWritten(400)
+            socket.disconnectFromServer()
+    except Exception:
+        pass
+
+
+def _acquire_single_instance_lock() -> bool:
+    """
+    Acquires a per-session Windows mutex before loading heavy ML/OCR libraries.
+    Returns True if this is the primary instance, False if another instance is active.
+    """
+    global _SINGLE_INSTANCE_HANDLE
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
+        err = ctypes.get_last_error()
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            if handle:
+                kernel32.CloseHandle(handle)
+            return False
+        _SINGLE_INSTANCE_HANDLE = handle
+        return True
+    except Exception:
+        probe = QLocalSocket()
+        probe.connectToServer(SINGLE_INSTANCE_KEY)
+        if probe.waitForConnected(200):
+            probe.write(b"SHOW")
+            probe.waitForBytesWritten(200)
+            probe.disconnectFromServer()
+            return False
+        return True
+
+
+if __name__ == "__main__":
+    if not _acquire_single_instance_lock():
+        _notify_running_instance()
+        sys.exit(0)
 
 import keyboard
 
@@ -505,15 +558,22 @@ class AssistantWindow(QMainWindow):
                     return True
         return super().eventFilter(obj, event)
 
+    def bring_to_front(self) -> None:
+        """Restores and focuses the floating assistant panel if hidden or minimized."""
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        self._position_bottom_right()
+
     def toggle_visibility(self) -> None:
         """Toggles show / hide visibility of the floating assistant panel."""
         if self.isVisible():
             self.hide()
         else:
-            self.show()
-            self.raise_()
-            self.activateWindow()
-            self._position_bottom_right()
+            self.bring_to_front()
 
     def close_app_fully(self) -> None:
         """Gracefully releases background listeners and exits app application execution."""
@@ -938,6 +998,24 @@ def main() -> None:
     app.setQuitOnLastWindowClosed(False)
     
     window = AssistantWindow()
+
+    # Single-instance IPC listener so subsequent clicks restore the active window
+    QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+    instance_server = QLocalServer(app)
+
+    def _on_new_instance_connection() -> None:
+        while instance_server.hasPendingConnections():
+            conn = instance_server.nextPendingConnection()
+            if conn:
+                conn.waitForReadyRead(200)
+                conn.readAll()
+                conn.close()
+                conn.deleteLater()
+        window.bring_to_front()
+
+    instance_server.newConnection.connect(_on_new_instance_connection)
+    instance_server.listen(SINGLE_INSTANCE_KEY)
+
     window.show()
     
     sys.exit(app.exec())
