@@ -137,9 +137,15 @@ class OcrEngine:
         """Uses Ollama's multimodal vision model to transcribe Sinhala text directly from the image."""
         try:
             import ollama
-            from utils import OLLAMA_MODEL, OLLAMA_HOST
+            from utils import OLLAMA_MODEL, OLLAMA_HOST, get_ranked_ollama_models, is_retryable_model_error
             
             client = ollama.Client(host=OLLAMA_HOST)
+            try:
+                candidates = get_ranked_ollama_models(client, require_vision=True)
+            except Exception:
+                candidates = []
+            if not candidates:
+                candidates = [OLLAMA_MODEL]
             
             prompt = (
                 "You are an expert Sinhala OCR system. Carefully inspect the provided image and transcribe all Sinhala text exactly as it is written. "
@@ -147,16 +153,27 @@ class OcrEngine:
                 "Provide ONLY the raw Sinhala text transcribed. If no Sinhala text is detected, respond with 'No Sinhala text detected.'"
             )
             
-            response = client.chat(
-                model=OLLAMA_MODEL,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": prompt,
-                        "images": [image_path]
-                    }
-                ]
-            )
-            return response.get("message", {}).get("content", "").strip()
+            last_err: Exception | None = None
+            for idx, model_name in enumerate(candidates):
+                try:
+                    response = client.chat(
+                        model=model_name,
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": prompt,
+                                "images": [image_path]
+                            }
+                        ]
+                    )
+                    msg = response.get("message", {}) if isinstance(response, dict) else getattr(response, "message", None)
+                    content = (msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")) or ""
+                    return str(content).strip()
+                except Exception as model_err:
+                    last_err = model_err
+                    if idx + 1 < len(candidates) and is_retryable_model_error(str(model_err)):
+                        continue
+                    raise
+            raise last_err if last_err else RuntimeError("No available vision model")
         except Exception as e:
             return f"Sinhala AI-OCR Error: {str(e)}"

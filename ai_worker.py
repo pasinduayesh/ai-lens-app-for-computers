@@ -2,7 +2,7 @@ import os
 from typing import List, Dict, Any, Optional
 from PyQt6.QtCore import QThread, pyqtSignal
 import ollama
-from utils import OLLAMA_MODEL, OLLAMA_HOST
+from utils import OLLAMA_MODEL, OLLAMA_HOST, get_ranked_ollama_models, is_retryable_model_error
 
 class AiWorker(QThread):
     """
@@ -51,26 +51,49 @@ class AiWorker(QThread):
                 
             messages.append(active_message)
 
-            # Check if model exists, if not we try to query or fail gracefully
-            # client.chat will automatically download/pull or raise an error if not found.
-            # We call chat with stream=True
-            stream = client.chat(
-                model=OLLAMA_MODEL,
-                messages=messages,
-                stream=True
-            )
-            
+            # Select the best available local/cloud model (with automatic fallback on quota/model errors)
+            has_image = bool(self.image_path and os.path.exists(self.image_path))
+            try:
+                candidates = get_ranked_ollama_models(client, require_vision=has_image)
+            except Exception:
+                candidates = []
+            if not candidates:
+                candidates = [OLLAMA_MODEL]
+
             full_response = ""
-            for chunk in stream:
-                if self.isInterruptionRequested():
+            last_error: Optional[Exception] = None
+            for idx, model_name in enumerate(candidates):
+                emitted_any = False
+                try:
+                    stream = client.chat(
+                        model=model_name,
+                        messages=messages,
+                        stream=True
+                    )
+                    for chunk in stream:
+                        if self.isInterruptionRequested():
+                            break
+
+                        # Extract character token chunk from chat payload
+                        chunk_msg = chunk.get("message", {}) if isinstance(chunk, dict) else getattr(chunk, "message", None)
+                        chunk_text = (
+                            chunk_msg.get("content", "") if isinstance(chunk_msg, dict) else getattr(chunk_msg, "content", "")
+                        ) or ""
+                        if chunk_text:
+                            emitted_any = True
+                            full_response += chunk_text
+                            self.chunk_received.emit(chunk_text)
+                    last_error = None
                     break
-                
-                # Extract character token chunk from chat payload
-                chunk_text = chunk.get("message", {}).get("content", "")
-                if chunk_text:
-                    full_response += chunk_text
-                    self.chunk_received.emit(chunk_text)
-            
+                except Exception as model_err:
+                    last_error = model_err
+                    if not emitted_any and idx + 1 < len(candidates) and is_retryable_model_error(str(model_err)):
+                        continue
+                    raise
+
+            if last_error is not None:
+                raise last_error
+
             if not self.isInterruptionRequested():
                 self.finished.emit(full_response)
                 

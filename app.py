@@ -18,7 +18,8 @@ import keyboard
 # Modular imports
 from utils import (
     setup_high_dpi, initialize_directories, OLLAMA_MODEL, 
-    OLLAMA_HOST, HOTKEY_SEQUENCE, HotkeySignalBridge, DARK_STYLESHEET
+    OLLAMA_HOST, HOTKEY_SEQUENCE, HotkeySignalBridge, DARK_STYLESHEET,
+    get_ranked_ollama_models
 )
 from history import DatabaseManager
 from ocr_engine import OcrEngine
@@ -71,28 +72,18 @@ class SinhalaOcrWorker(QThread):
 
 
 class StatusWorker(QThread):
-    """Background worker to check Ollama host state and verify if the gemma model is pulled."""
+    """Background worker to check Ollama host state and select the best available model."""
     status_checked = pyqtSignal(bool, str)
 
     def run(self) -> None:
         import ollama
         try:
             client = ollama.Client(host=OLLAMA_HOST)
-            models_data = client.list()
-            models_list = models_data.get("models", [])
-            models = [m.get("model", m.get("name", "")) for m in models_list]
-            
-            # Match strict or loose model signature
-            has_model = False
-            for m in models:
-                if OLLAMA_MODEL in m or m in OLLAMA_MODEL:
-                    has_model = True
-                    break
-            
-            if has_model:
-                self.status_checked.emit(True, "Ollama Online")
+            ranked = get_ranked_ollama_models(client, require_vision=True)
+            if ranked:
+                self.status_checked.emit(True, f"Ollama Online · {ranked[0]}")
             else:
-                self.status_checked.emit(True, f"Ollama Online (Model '{OLLAMA_MODEL}' not pulled)")
+                self.status_checked.emit(True, f"Ollama Online (No compatible model pulled)")
         except Exception:
             self.status_checked.emit(False, "Ollama Offline")
 

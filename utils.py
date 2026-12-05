@@ -1,6 +1,6 @@
 import os
 import sys
-from typing import Final
+from typing import Any, Final, List, Tuple
 from PyQt6.QtCore import QObject, pyqtSignal
 
 # ---------------------------------------------------------
@@ -205,3 +205,101 @@ QToolButton:hover {
     border: 1px solid #3388ff;
 }
 """
+
+# ---------------------------------------------------------
+# Smart Ollama Model Selection & Fallback Helpers
+# ---------------------------------------------------------
+def _extract_model_meta(entry: Any) -> Tuple[str, int]:
+    """Extracts (model_name, byte_size) from a dict or Ollama SDK model object."""
+    if isinstance(entry, dict):
+        name = entry.get("model") or entry.get("name") or ""
+        size = int(entry.get("size") or 0)
+    else:
+        name = getattr(entry, "model", None) or getattr(entry, "name", "") or ""
+        size = int(getattr(entry, "size", 0) or 0)
+    return str(name), size
+
+
+def _get_model_capabilities(client: Any, model_name: str) -> List[str]:
+    """Safely queries a model's declared capabilities (e.g., ['completion', 'vision'])."""
+    try:
+        info = client.show(model_name)
+        caps = info.get("capabilities", []) if isinstance(info, dict) else getattr(info, "capabilities", [])
+        return [str(c).lower() for c in (caps or [])]
+    except Exception:
+        return []
+
+
+def is_cloud_ollama_model(model_name: str, size: int = 0) -> bool:
+    """Returns True for remote Ollama cloud models or stub-sized entries."""
+    lowered = model_name.lower()
+    if ":cloud" in lowered or "-cloud" in lowered:
+        return True
+    return 0 < size < 1024 * 1024
+
+
+def is_retryable_model_error(error_msg: str) -> bool:
+    """Returns True when an Ollama error indicates quota/model issues recoverable via fallback."""
+    lowered = error_msg.lower()
+    return any(
+        token in lowered
+        for token in ("402", "credits", "subscribe", "payment", "quota", "not found", "404", "does not support images")
+    )
+
+
+def get_ranked_ollama_models(client: Any, require_vision: bool = True) -> List[str]:
+    """
+    Lists installed Ollama models and ranks them from best to fallback:
+    1. Vision capability match (when require_vision=True)
+    2. Local models before cloud models (avoids 402 credit exhaustion)
+    3. Preferred model family (gemma4 > gemma3 > qwen > llama > others)
+    4. Larger model size (higher capability) first
+    """
+    models_data = client.list()
+    raw_models = models_data.get("models", []) if isinstance(models_data, dict) else getattr(models_data, "models", [])
+
+    scored: List[Tuple[Tuple[int, int, int, int, str], str]] = []
+    for entry in raw_models or []:
+        name, size = _extract_model_meta(entry)
+        if not name:
+            continue
+
+        caps = _get_model_capabilities(client, name)
+        if "embedding" in caps and "completion" not in caps:
+            continue
+        if not caps and "embed" in name.lower():
+            continue
+
+        lowered = name.lower()
+        has_vision = ("vision" in caps) or (
+            not caps and any(k in lowered for k in ("gemma4", "gemma3", "vision", "-vl", "vl:", "llava", "minicpm-v"))
+        )
+        is_cloud = is_cloud_ollama_model(name, size)
+
+        if "gemma4" in lowered:
+            family_rank = 0
+        elif "gemma3" in lowered:
+            family_rank = 1
+        elif "qwen3" in lowered or "qwen2.5" in lowered:
+            family_rank = 2
+        elif "llama4" in lowered or "llama3" in lowered:
+            family_rank = 3
+        elif "gemma" in lowered:
+            family_rank = 4
+        elif "phi" in lowered or "mistral" in lowered:
+            family_rank = 5
+        else:
+            family_rank = 6
+
+        vision_penalty = 0 if (not require_vision or has_vision) else 1
+        cloud_penalty = 1 if is_cloud else 0
+        scored.append(((vision_penalty, cloud_penalty, family_rank, -size, lowered), name))
+
+    scored.sort(key=lambda item: item[0])
+    return [name for _, name in scored]
+
+
+def select_best_ollama_model(client: Any, require_vision: bool = True) -> str:
+    """Returns the best available Ollama model or the default fallback constant."""
+    ranked = get_ranked_ollama_models(client, require_vision=require_vision)
+    return ranked[0] if ranked else OLLAMA_MODEL

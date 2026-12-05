@@ -2,7 +2,7 @@ import urllib.parse
 import requests
 from typing import Final
 import ollama
-from utils import OLLAMA_MODEL, OLLAMA_HOST
+from utils import OLLAMA_MODEL, OLLAMA_HOST, get_ranked_ollama_models, is_retryable_model_error
 
 class Translator:
     """Manages translation between English and Sinhala using Ollama AI or a keyless web API fallback."""
@@ -36,12 +36,18 @@ class Translator:
             source_lang = detected
             target_lang = "en" if detected == "si" else "si"
 
-        # Try Ollama translation first
+        # Try Ollama translation first across ranked available models
         try:
             ollama_client = ollama.Client(host=OLLAMA_HOST)
+            try:
+                candidates = get_ranked_ollama_models(ollama_client, require_vision=False)
+            except Exception:
+                candidates = []
+            if not candidates:
+                candidates = [OLLAMA_MODEL]
             
             source_full = "Sinhala" if source_lang == "si" else "English"
-            target_full = "English" if target_lang == "si" else "Sinhala"
+            target_full = "Sinhala" if target_lang == "si" else "English"
             
             prompt = (
                 f"You are a professional translator. Translate the following text from {source_full} to {target_full}. "
@@ -49,15 +55,22 @@ class Translator:
                 f"Text to translate:\n{text_stripped}"
             )
             
-            response = ollama_client.generate(
-                model=OLLAMA_MODEL,
-                prompt=prompt,
-                options={"temperature": 0.1, "num_predict": 1024}
-            )
-            
-            translated_text = response.get("response", "").strip()
-            if translated_text:
-                return translated_text
+            for idx, model_name in enumerate(candidates):
+                try:
+                    response = ollama_client.generate(
+                        model=model_name,
+                        prompt=prompt,
+                        options={"temperature": 0.1, "num_predict": 1024}
+                    )
+                    translated_text = (
+                        response.get("response", "") if isinstance(response, dict) else getattr(response, "response", "")
+                    ) or ""
+                    if str(translated_text).strip():
+                        return str(translated_text).strip()
+                except Exception as model_err:
+                    if idx + 1 < len(candidates) and is_retryable_model_error(str(model_err)):
+                        continue
+                    break
         except Exception:
             # Fallback to keyless web translation if local Ollama fails or is unreachable
             pass
