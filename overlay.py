@@ -1,6 +1,7 @@
 import os
 import time
 from typing import List, Dict, Any, Optional, Callable
+import PyQt6.QtCore as QtCore
 from PyQt6.QtCore import Qt, QRect, QRectF, QPoint, QSize, pyqtSignal, QObject, QThread
 from PyQt6.QtGui import QPainter, QPainterPath, QColor, QPen, QBrush, QPixmap, QImage, QGuiApplication, QScreen
 from PyQt6.QtWidgets import QWidget, QFrame, QPushButton, QHBoxLayout, QLabel, QVBoxLayout, QGraphicsDropShadowEffect
@@ -30,6 +31,14 @@ class OverlayOcrWorker(QThread):
         try:
             results = self.ocr_engine.extract_text(self.image_path)
             raw_text = results.get("text", "").strip()
+            if not raw_text:
+                # Fallback to Ollama Vision for Sinhala / non-Latin script when offline EasyOCR finds nothing
+                try:
+                    ai_text = self.ocr_engine.extract_sinhala_text_via_ai(self.image_path)
+                    if ai_text and ai_text != "No Sinhala text detected.":
+                        raw_text = ai_text
+                except Exception:
+                    pass
             self.finished.emit(raw_text)
         except Exception as e:
             self.error.emit(str(e))
@@ -182,6 +191,7 @@ class OverlayWindow(QWidget):
         # Resizing and movement handles state
         self.active_handle: Optional[str] = None # 'top-left', 'top-right', 'bottom-left', 'bottom-right', 'move', 'new'
         self.drag_offset = QPoint()
+        self.resize_anchor = QPoint()
         self.is_adjusting = False # Enters adjustment mode once first crop is confirmed
         self.corner_bracket_size = 18
         self.handle_detection_size = 24
@@ -189,6 +199,11 @@ class OverlayWindow(QWidget):
         # Floating elements
         self.menu_bar: Optional[FloatingMenuBar] = None
         self.tooltip_bubble: Optional[QLabel] = None
+
+        # Active overlay background workers
+        self.ocr_worker: Optional[OverlayOcrWorker] = None
+        self.trans_ocr_worker: Optional[OverlayOcrWorker] = None
+        self.trans_worker: Optional[OverlayTranslateWorker] = None
         
         self.setCursor(Qt.CursorShape.CrossCursor)
 
@@ -216,7 +231,7 @@ class OverlayWindow(QWidget):
                 painter.drawLine(self.drawn_points[i], self.drawn_points[i+1])
                 
         # Case B: Crop selection box is active
-        elif self.selection_rect and not self.selection_rect.isEmpty():
+        elif self.selection_rect is not None and not self.selection_rect.normalized().isEmpty():
             rect = self.selection_rect.normalized()
             
             # 2. Draw surrounding dimmed area with seamless cutout hole
@@ -278,19 +293,23 @@ class OverlayWindow(QWidget):
             self.tooltip_bubble = None
 
         if event.button() == Qt.MouseButton.LeftButton:
-            if self.is_adjusting and self.selection_rect:
+            if self.is_adjusting and self.selection_rect is not None:
                 rect = self.selection_rect.normalized()
                 left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
                 
-                # Check corners coordinates
+                # Check corners coordinates and lock the opposite corner as fixed resize anchor
                 if (pos - QPoint(left, top)).manhattanLength() < self.handle_detection_size:
                     self.active_handle = "top-left"
+                    self.resize_anchor = rect.bottomRight()
                 elif (pos - QPoint(right, top)).manhattanLength() < self.handle_detection_size:
                     self.active_handle = "top-right"
+                    self.resize_anchor = rect.bottomLeft()
                 elif (pos - QPoint(left, bottom)).manhattanLength() < self.handle_detection_size:
                     self.active_handle = "bottom-left"
+                    self.resize_anchor = rect.topRight()
                 elif (pos - QPoint(right, bottom)).manhattanLength() < self.handle_detection_size:
                     self.active_handle = "bottom-right"
+                    self.resize_anchor = rect.topLeft()
                 elif rect.contains(pos):
                     # Pan selection area
                     self.active_handle = "move"
@@ -316,7 +335,7 @@ class OverlayWindow(QWidget):
         pos = event.pos()
         
         # Cursor styling updates depending on proximity to corner handles
-        if self.is_adjusting and self.selection_rect and not event.buttons():
+        if self.is_adjusting and self.selection_rect is not None and not event.buttons():
             rect = self.selection_rect.normalized()
             left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
             
@@ -335,23 +354,21 @@ class OverlayWindow(QWidget):
         
         # Actively applying changes on drag
         if event.buttons() == Qt.MouseButton.LeftButton:
+            clamped_pos = QPoint(
+                max(0, min(self.width() - 1, pos.x())),
+                max(0, min(self.height() - 1, pos.y()))
+            )
             if self.active_handle == "new":
-                self.drawn_points.append(pos)
-            elif self.selection_rect:
-                rect = self.selection_rect
+                self.drawn_points.append(clamped_pos)
+            elif self.selection_rect is not None:
+                rect = self.selection_rect.normalized()
                 if self.active_handle == "move":
                     new_top_left = pos - self.drag_offset
-                    new_rect = QRect(new_top_left, rect.size())
-                    if self.rect().contains(new_rect):
-                        self.selection_rect = new_rect
-                elif self.active_handle == "top-left":
-                    self.selection_rect = QRect(pos, rect.bottomRight())
-                elif self.active_handle == "top-right":
-                    self.selection_rect = QRect(QPoint(rect.left(), pos.y()), QPoint(pos.x(), rect.bottom()))
-                elif self.active_handle == "bottom-left":
-                    self.selection_rect = QRect(QPoint(pos.x(), rect.top()), QPoint(rect.right(), pos.y()))
-                elif self.active_handle == "bottom-right":
-                    self.selection_rect = QRect(rect.topLeft(), pos)
+                    clamped_x = max(0, min(self.width() - rect.width(), new_top_left.x()))
+                    clamped_y = max(0, min(self.height() - rect.height(), new_top_left.y()))
+                    self.selection_rect = QRect(clamped_x, clamped_y, rect.width(), rect.height())
+                elif self.active_handle in ("top-left", "top-right", "bottom-left", "bottom-right"):
+                    self.selection_rect = QRect(self.resize_anchor, clamped_pos).normalized()
             
             self.update()
             
@@ -385,6 +402,17 @@ class OverlayWindow(QWidget):
                         self.menu_bar.hide()
                         
                 self.drawn_points = []
+            elif self.selection_rect is not None:
+                norm = self.selection_rect.normalized()
+                if norm.width() > 10 and norm.height() > 10:
+                    self.selection_rect = norm
+                    if self.menu_bar and self.menu_bar.isVisible():
+                        self._reposition_menu_bar()
+                else:
+                    self.selection_rect = None
+                    self.is_adjusting = False
+                    if self.menu_bar:
+                        self.menu_bar.hide()
             
             self.active_handle = None
             self.update()
@@ -416,27 +444,29 @@ class OverlayWindow(QWidget):
 
     def _reposition_menu_bar(self) -> None:
         """Aligns the menu pill directly above the selection, or underneath if pressed against screen edge."""
-        if not self.selection_rect or not self.menu_bar:
+        if self.selection_rect is None or not self.menu_bar:
             return
             
-        rect = self.selection_rect
+        rect = self.selection_rect.normalized()
         menu_width = self.menu_bar.width()
+        menu_height = self.menu_bar.height()
         
         # Center horizontally relative to crop rectangle
         x = rect.left() + (rect.width() - menu_width) // 2
         # Bound limit horizontally
         x = max(10, min(self.width() - menu_width - 10, x))
         
-        # Position 45px above rect. If too close to screen top, position 15px below rect bottom.
+        # Position 48px above rect. If too close to screen top, position 12px below rect bottom.
         y = rect.top() - 48
         if y < 10:
             y = rect.bottom() + 12
+        y = max(10, min(self.height() - menu_height - 10, y))
             
         self.menu_bar.move(x, y)
 
     def _save_active_crop(self) -> str:
         """Crops the background desktop capture coordinates and saves to disk."""
-        if not self.selection_rect:
+        if self.selection_rect is None:
             return ""
             
         rect = self.selection_rect.normalized()
@@ -459,10 +489,22 @@ class OverlayWindow(QWidget):
         cropped = self.background_pixmap.copy(phys_rect)
         initialize_directories()
         
-        timestamp_str = time.strftime("%Y%m%d_%H%M%S")
+        timestamp_str = f"{time.strftime('%Y%m%d_%H%M%S')}_{int(time.time() * 1000) % 1000:03d}"
         save_path = os.path.normpath(os.path.join(SCREENSHOTS_DIR, f"cap_{timestamp_str}.png"))
         cropped.save(save_path, "PNG")
         return save_path
+
+    def cleanup_workers(self) -> None:
+        """Safely waits for any active overlay background threads before closing."""
+        for worker_attr in ("ocr_worker", "trans_ocr_worker", "trans_worker"):
+            worker = getattr(self, worker_attr, None)
+            if worker and worker.isRunning():
+                worker.requestInterruption()
+                worker.wait(1500)
+
+    def closeEvent(self, event: Any) -> None:
+        self.cleanup_workers()
+        super().closeEvent(event)
 
     # ---------------------------------------------------------
     # Floating Actions Routing (Copy, Translate, Ask AI)
@@ -471,13 +513,15 @@ class OverlayWindow(QWidget):
         """Saves cropped selection and routes coordinates to AI Assistant orchestrator."""
         save_path = self._save_active_crop()
         if save_path:
-            self.emitter.screenshot_captured.emit(save_path)
+            self.cleanup_workers()
             if self.menu_bar:
                 self.menu_bar.hide()
-            self.close()
+            self.emitter.screenshot_captured.emit(save_path)
 
     def handle_action_copy(self) -> None:
         """Performs localized background OCR on selection and copies text instantly."""
+        if self.ocr_worker and self.ocr_worker.isRunning():
+            return
         save_path = self._save_active_crop()
         if not save_path or not self.menu_bar:
             return
@@ -515,6 +559,10 @@ class OverlayWindow(QWidget):
 
     def handle_action_translate(self) -> None:
         """Performs background OCR, feeds text into Translator, and displays in bubble."""
+        if (self.trans_ocr_worker and self.trans_ocr_worker.isRunning()) or (
+            self.trans_worker and self.trans_worker.isRunning()
+        ):
+            return
         save_path = self._save_active_crop()
         if not save_path or not self.menu_bar:
             return
@@ -569,20 +617,21 @@ class OverlayWindow(QWidget):
             padding: 6px 16px;
             border-radius: 12px;
         """)
+        badge.adjustSize()
         
-        # Align center right above the menu pill
+        # Align center right above the menu pill (flip below if near top edge)
         menu_pos = self.menu_bar.pos()
-        badge.move(menu_pos.x() + (self.menu_bar.width() - badge.width()) // 2, menu_pos.y() - 32)
+        x = menu_pos.x() + (self.menu_bar.width() - badge.width()) // 2
+        x = max(10, min(self.width() - badge.width() - 10, x))
+        y = menu_pos.y() - badge.height() - 8
+        if y < 10:
+            y = menu_pos.y() + self.menu_bar.height() + 8
+        badge.move(x, y)
         badge.show()
         badge.raise_()
         
         # Quick autodelete timer
-        time_to_delete = 1200 # ms
-        def fade():
-            badge.deleteLater()
-            
-        import PyQt6.QtCore as QtCore
-        QtCore.QTimer.singleShot(time_to_delete, fade)
+        QtCore.QTimer.singleShot(1200, badge.deleteLater)
 
     def _show_translation_bubble(self, translated_text: str) -> None:
         """Draws a floating rounded translation card inside the active selection rectangle."""
@@ -625,11 +674,20 @@ class OverlayController:
         self.callback = callback
         self.windows: List[OverlayWindow] = []
         self.emitter = OverlaySignalEmitter()
-        self.emitter.screenshot_captured.connect(self.callback)
+        self.emitter.screenshot_captured.connect(self._on_screenshot_captured)
         self.emitter.capture_cancelled.connect(self.close_all)
 
+    def _on_screenshot_captured(self, path: str) -> None:
+        """Closes all active monitor overlays cleanly before invoking the callback."""
+        self.close_all()
+        self.callback(path)
+
+    def is_active(self) -> bool:
+        """Returns True if any capture overlay window is currently open."""
+        return any(win.isVisible() for win in self.windows)
+
     def trigger_overlay(self) -> None:
-        """Takes desktop screenshots on all monitors using MSS and shows the crop overlays."""
+        """Takes desktop screenshots on all monitors and shows the crop overlays."""
         self.close_all()
         
         screens = QGuiApplication.screens()
@@ -640,9 +698,11 @@ class OverlayController:
             dpr = screen.devicePixelRatio()
             geom = screen.geometry()
             
-            # Primary: Native hardware compositor grab (100% pixel-perfect 1:1, zero zoom/cut-off error)
+            # Primary: Native hardware compositor grab scoped to each monitor's geometry
             try:
-                pixmap = screen.grabWindow(0)
+                pixmap = screen.grabWindow(0, geom.x(), geom.y(), geom.width(), geom.height())
+                if pixmap.isNull():
+                    raise RuntimeError("grabWindow returned null pixmap")
                 pixmap.setDevicePixelRatio(dpr)
             except Exception:
                 # Fallback to MSS
@@ -679,6 +739,7 @@ class OverlayController:
     def close_all(self) -> None:
         """Gracefully closes all open overlay selector windows and releases resources."""
         for win in self.windows:
+            win.cleanup_workers()
             # Delete child overlays explicitly
             if win.menu_bar:
                 win.menu_bar.deleteLater()

@@ -26,6 +26,7 @@ class AiWorker(QThread):
 
     def run(self) -> None:
         """Runs the streaming chat interface using the Ollama Client in the worker thread."""
+        attempted_model = OLLAMA_MODEL
         try:
             client = ollama.Client(host=OLLAMA_HOST)
             
@@ -63,6 +64,7 @@ class AiWorker(QThread):
             full_response = ""
             last_error: Optional[Exception] = None
             for idx, model_name in enumerate(candidates):
+                attempted_model = model_name
                 emitted_any = False
                 try:
                     stream = client.chat(
@@ -107,8 +109,8 @@ class AiWorker(QThread):
                 )
             elif "not found" in error_msg.lower():
                 self.error.emit(
-                    f"Model '{OLLAMA_MODEL}' was not found. "
-                    f"Please run 'ollama pull {OLLAMA_MODEL}' in your terminal."
+                    f"Model '{attempted_model}' was not found. "
+                    f"Please run 'ollama pull {attempted_model}' in your terminal."
                 )
             else:
                 self.error.emit(f"AI Processing Error: {error_msg}")

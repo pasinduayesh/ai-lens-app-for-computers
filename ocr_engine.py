@@ -30,39 +30,30 @@ class OcrEngine:
         if not os.path.exists(image_path):
             raise FileNotFoundError(f"Image not found at path: {image_path}")
 
-        try:
-            reader = self._get_reader()
-            # EasyOCR can accept image paths directly
-            results = reader.readtext(image_path)
-            
-            # Reconstruct full text from read boxes, sorting vertically and horizontally
-            # results is a list of tuples: (bbox, text, confidence)
-            sorted_results = sorted(results, key=lambda x: (x[0][0][1], x[0][0][0]))
-            
-            raw_lines: List[str] = [item[1] for item in sorted_results]
-            full_text = "\n".join(raw_lines)
-            
-            # Extract emails and URLs
-            emails = self.detect_emails(full_text)
-            urls = self.detect_urls(full_text)
-            
-            # Detect potential code snippets
-            code_snippets = self.detect_code_snippets(raw_lines)
+        reader = self._get_reader()
+        # EasyOCR can accept image paths directly
+        results = reader.readtext(image_path)
 
-            return {
-                "text": full_text,
-                "code_snippets": code_snippets,
-                "urls": urls,
-                "emails": emails
-            }
-        except Exception as e:
-            # Return an empty dict structure with error text as text in case of issues
-            return {
-                "text": f"Error running OCR: {str(e)}",
-                "code_snippets": [],
-                "urls": [],
-                "emails": []
-            }
+        # Reconstruct full text from read boxes, sorting vertically and horizontally
+        # results is a list of tuples: (bbox, text, confidence)
+        sorted_results = sorted(results, key=lambda x: (x[0][0][1], x[0][0][0]))
+
+        raw_lines: List[str] = [item[1] for item in sorted_results]
+        full_text = "\n".join(raw_lines)
+
+        # Extract emails and URLs
+        emails = self.detect_emails(full_text)
+        urls = self.detect_urls(full_text)
+
+        # Detect potential code snippets
+        code_snippets = self.detect_code_snippets(raw_lines)
+
+        return {
+            "text": full_text,
+            "code_snippets": code_snippets,
+            "urls": urls,
+            "emails": emails
+        }
 
     def detect_emails(self, text: str) -> List[str]:
         """Detects unique email addresses using a robust regex pattern."""
@@ -135,45 +126,42 @@ class OcrEngine:
 
     def extract_sinhala_text_via_ai(self, image_path: str) -> str:
         """Uses Ollama's multimodal vision model to transcribe Sinhala text directly from the image."""
+        import ollama
+        from utils import OLLAMA_MODEL, OLLAMA_HOST, get_ranked_ollama_models, is_retryable_model_error
+
+        client = ollama.Client(host=OLLAMA_HOST)
         try:
-            import ollama
-            from utils import OLLAMA_MODEL, OLLAMA_HOST, get_ranked_ollama_models, is_retryable_model_error
-            
-            client = ollama.Client(host=OLLAMA_HOST)
+            candidates = get_ranked_ollama_models(client, require_vision=True)
+        except Exception:
+            candidates = []
+        if not candidates:
+            candidates = [OLLAMA_MODEL]
+
+        prompt = (
+            "You are an expert Sinhala OCR system. Carefully inspect the provided image and transcribe all Sinhala text exactly as it is written. "
+            "Do NOT translate the Sinhala text into English. Do NOT summarize or explain it. Do NOT write any English comments. "
+            "Provide ONLY the raw Sinhala text transcribed. If no Sinhala text is detected, respond with 'No Sinhala text detected.'"
+        )
+
+        last_err: Exception | None = None
+        for idx, model_name in enumerate(candidates):
             try:
-                candidates = get_ranked_ollama_models(client, require_vision=True)
-            except Exception:
-                candidates = []
-            if not candidates:
-                candidates = [OLLAMA_MODEL]
-            
-            prompt = (
-                "You are an expert Sinhala OCR system. Carefully inspect the provided image and transcribe all Sinhala text exactly as it is written. "
-                "Do NOT translate the Sinhala text into English. Do NOT summarize or explain it. Do NOT write any English comments. "
-                "Provide ONLY the raw Sinhala text transcribed. If no Sinhala text is detected, respond with 'No Sinhala text detected.'"
-            )
-            
-            last_err: Exception | None = None
-            for idx, model_name in enumerate(candidates):
-                try:
-                    response = client.chat(
-                        model=model_name,
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": prompt,
-                                "images": [image_path]
-                            }
-                        ]
-                    )
-                    msg = response.get("message", {}) if isinstance(response, dict) else getattr(response, "message", None)
-                    content = (msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")) or ""
-                    return str(content).strip()
-                except Exception as model_err:
-                    last_err = model_err
-                    if idx + 1 < len(candidates) and is_retryable_model_error(str(model_err)):
-                        continue
-                    raise
-            raise last_err if last_err else RuntimeError("No available vision model")
-        except Exception as e:
-            return f"Sinhala AI-OCR Error: {str(e)}"
+                response = client.chat(
+                    model=model_name,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": prompt,
+                            "images": [image_path]
+                        }
+                    ]
+                )
+                msg = response.get("message", {}) if isinstance(response, dict) else getattr(response, "message", None)
+                content = (msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")) or ""
+                return str(content).strip()
+            except Exception as model_err:
+                last_err = model_err
+                if idx + 1 < len(candidates) and is_retryable_model_error(str(model_err)):
+                    continue
+                raise
+        raise last_err if last_err else RuntimeError("No available vision model")

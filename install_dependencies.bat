@@ -50,7 +50,7 @@ echo.
 echo Next Steps:
 echo 1. Ensure Ollama is installed on this laptop (from ollama.com).
 echo 2. In a terminal, pull the required AI model:
-echo    ollama pull gemma4:31b-cloud
+echo    ollama pull gemma3
 echo 3. Run ScreenLens AI:
 echo    python app.py
 echo.

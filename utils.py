@@ -24,7 +24,15 @@ def setup_high_dpi() -> None:
 # ---------------------------------------------------------
 # Directory Initialization & Path Configurations
 # ---------------------------------------------------------
-WORKSPACE_DIR: Final[str] = os.path.dirname(os.path.abspath(__file__))
+def _resolve_data_dir() -> str:
+    """Returns a writable user-data directory for screenshots and SQLite history."""
+    if getattr(sys, "frozen", False):
+        local_app_data = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(local_app_data, "ScreenLens AI")
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+WORKSPACE_DIR: Final[str] = _resolve_data_dir()
 SCREENSHOTS_DIR: Final[str] = os.path.join(WORKSPACE_DIR, "screenshots")
 DATABASE_PATH: Final[str] = os.path.join(WORKSPACE_DIR, "screenlens.db")
 
@@ -35,7 +43,7 @@ def initialize_directories() -> None:
 # ---------------------------------------------------------
 # Application Constants
 # ---------------------------------------------------------
-OLLAMA_MODEL: Final[str] = "gemma4:31b-cloud"
+OLLAMA_MODEL: Final[str] = "gemma3"
 OLLAMA_HOST: Final[str] = "http://localhost:11434"
 HOTKEY_SEQUENCE: Final[str] = "ctrl+shift+s"
 
@@ -272,7 +280,10 @@ def get_ranked_ollama_models(client: Any, require_vision: bool = True) -> List[s
 
         lowered = name.lower()
         has_vision = ("vision" in caps) or (
-            not caps and any(k in lowered for k in ("gemma3", "gemma4", "vision", "-vl", "vl:", "llava", "minicpm-v"))
+            not caps
+            and "gemma3:1b" not in lowered
+            and "gemma3:270m" not in lowered
+            and any(k in lowered for k in ("gemma3", "gemma4", "vision", "-vl", "vl:", "llava", "minicpm-v"))
         )
         is_cloud = is_cloud_ollama_model(name, size)
 

@@ -1,4 +1,6 @@
 import ctypes
+import ctypes.wintypes
+import glob
 import os
 import sys
 import time
@@ -6,7 +8,7 @@ import urllib.parse
 import webbrowser
 from typing import List, Dict, Any, Optional
 
-from PyQt6.QtCore import Qt, QCoreApplication, QThread, pyqtSignal, QSize, QPoint
+from PyQt6.QtCore import Qt, QCoreApplication, QAbstractNativeEventFilter, QThread, QTimer, pyqtSignal, QSize, QPoint
 from PyQt6.QtGui import QIcon, QPixmap, QImage, QGuiApplication, QMouseEvent
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
@@ -72,7 +74,7 @@ import keyboard
 from utils import (
     setup_high_dpi, initialize_directories, OLLAMA_MODEL, 
     OLLAMA_HOST, HOTKEY_SEQUENCE, HotkeySignalBridge, DARK_STYLESHEET,
-    get_ranked_ollama_models
+    SCREENSHOTS_DIR, get_ranked_ollama_models
 )
 from history import DatabaseManager
 from ocr_engine import OcrEngine
@@ -83,6 +85,23 @@ from tray import ScreenLensTray
 
 # Initialize DPI configurations before any GUI action
 setup_high_dpi()
+
+
+class Win32HotkeyFilter(QAbstractNativeEventFilter):
+    """Native Windows event filter catching WM_HOTKEY even over elevated foreground apps."""
+
+    def __init__(self, hotkey_id: int, bridge: HotkeySignalBridge) -> None:
+        super().__init__()
+        self.hotkey_id = hotkey_id
+        self.bridge = bridge
+
+    def nativeEventFilter(self, eventType: Any, message: Any) -> tuple[bool, int]:
+        if eventType == b"windows_generic_MSG" and message is not None:
+            msg = ctypes.wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0312 and msg.wParam == self.hotkey_id:
+                self.bridge.hotkey_triggered.emit()
+                return True, 0
+        return False, 0
 
 # ---------------------------------------------------------
 # Threaded Workers for UI Fluidity
@@ -164,9 +183,24 @@ class AssistantWindow(QMainWindow):
         self.active_screenshot_path: Optional[str] = None
         self.active_screenshot_id: Optional[int] = None
         self.extracted_ocr_data: Dict[str, Any] = {"text": "", "code_snippets": [], "urls": [], "emails": []}
+        self.accumulated_ai_response: str = ""
+        self._chat_markdown_blocks: List[str] = []
         
-        # Dragging variables for borderless window movement
+        # Dragging and window lifecycle state
+        self.drag_mode: Optional[str] = None
         self.drag_position = QPoint()
+        self._user_moved: bool = False
+        self._force_quit: bool = False
+
+        # Tracked worker and IPC references for safe shutdown
+        self.status_worker: Optional[StatusWorker] = None
+        self.ocr_worker: Optional[OcrWorker] = None
+        self.sinhala_ocr_worker: Optional[SinhalaOcrWorker] = None
+        self.trans_worker: Optional[QThread] = None
+        self.ai_worker: Optional[AiWorker] = None
+        self.instance_server: Optional[QLocalServer] = None
+        self._win32_hotkey_registered: bool = False
+        self._win32_hotkey_filter: Optional[Win32HotkeyFilter] = None
         
         # 2. Window Configurations
         self.setWindowFlags(
@@ -193,11 +227,8 @@ class AssistantWindow(QMainWindow):
         # 5. Connect Global Keyboard Hotkeys via a Safe Qt Bridge
         self.hotkey_bridge = HotkeySignalBridge()
         self.hotkey_bridge.hotkey_triggered.connect(self.trigger_screenshot_mode)
-        
-        try:
-            keyboard.add_hotkey(HOTKEY_SEQUENCE, self.hotkey_bridge.hotkey_triggered.emit)
-        except Exception as e:
-            self.append_system_log(f"Warning: Global hotkey registration failed ({e}). Use System Tray to capture.")
+
+        self._register_global_hotkey()
             
         # 6. Initialize System Tray Integration
         self.tray = ScreenLensTray(
@@ -229,6 +260,38 @@ class AssistantWindow(QMainWindow):
             x = max(screen_geom.left() + 10, screen_geom.right() - self.width() - 20)
             y = max(screen_geom.top() + 10, screen_geom.bottom() - self.height() - 20)
             self.move(x, y)
+
+    def _ensure_within_screen(self) -> None:
+        """Keeps window bounds inside the current screen without resetting user-dragged positions."""
+        if not self._user_moved:
+            self._position_bottom_right()
+            return
+        screen = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
+        if screen:
+            sg = screen.availableGeometry()
+            clamped_x = max(sg.left(), min(sg.right() - self.width(), self.x()))
+            clamped_y = max(sg.top(), min(sg.bottom() - self.height(), self.y()))
+            self.move(clamped_x, clamped_y)
+
+    def _register_global_hotkey(self) -> None:
+        """Registers Ctrl+Shift+S via Win32 RegisterHotKey (works over admin windows) with keyboard fallback."""
+        try:
+            # MOD_CONTROL (0x0002) | MOD_SHIFT (0x0004) | MOD_NOREPEAT (0x4000), VK_S (0x53)
+            ok = ctypes.windll.user32.RegisterHotKey(int(self.winId()), 1, 0x0002 | 0x0004 | 0x4000, 0x53)
+            if ok:
+                app_inst = QCoreApplication.instance()
+                if app_inst:
+                    self._win32_hotkey_filter = Win32HotkeyFilter(1, self.hotkey_bridge)
+                    app_inst.installNativeEventFilter(self._win32_hotkey_filter)
+                    self._win32_hotkey_registered = True
+                    return
+        except Exception:
+            pass
+
+        try:
+            keyboard.add_hotkey(HOTKEY_SEQUENCE, self.hotkey_bridge.hotkey_triggered.emit)
+        except Exception as e:
+            self.append_system_log(f"Warning: Global hotkey registration failed ({e}). Use System Tray to capture.")
 
     def _setup_ui(self) -> None:
         """Builds and nests the layout hierarchy."""
@@ -491,11 +554,12 @@ class AssistantWindow(QMainWindow):
             return
 
         # B. Left button drag actions
-        if event.buttons() == Qt.MouseButton.LeftButton and hasattr(self, 'drag_mode'):
+        if event.buttons() == Qt.MouseButton.LeftButton and self.drag_mode:
             screen = QGuiApplication.screenAt(event.globalPosition().toPoint()) or QGuiApplication.primaryScreen()
             sg = screen.availableGeometry() if screen else None
             
             if self.drag_mode == "move" and not self.drag_position.isNull():
+                self._user_moved = True
                 new_pos = event.globalPosition().toPoint() - self.drag_position
                 if sg:
                     clamped_x = max(sg.left(), min(sg.right() - self.width(), new_pos.x()))
@@ -505,6 +569,7 @@ class AssistantWindow(QMainWindow):
                     self.move(new_pos)
                 event.accept()
             elif self.drag_mode == "resize-bottom-right":
+                self._user_moved = True
                 max_w = (sg.right() - self.x()) if sg else 2500
                 max_h = (sg.bottom() - self.y()) if sg else 2500
                 w = max(350, min(max_w, pos.x()))
@@ -512,6 +577,7 @@ class AssistantWindow(QMainWindow):
                 self.resize(w, h)
                 event.accept()
             elif self.drag_mode == "resize-bottom-left":
+                self._user_moved = True
                 max_h = (sg.bottom() - self.y()) if sg else 2500
                 h = max(500, min(max_h, pos.y()))
                 proposed_x = self.x() + pos.x()
@@ -524,6 +590,7 @@ class AssistantWindow(QMainWindow):
                     self.resize(self.width(), h)
                 event.accept()
             elif self.drag_mode == "resize-left":
+                self._user_moved = True
                 proposed_x = self.x() + pos.x()
                 min_x = sg.left() if sg else 0
                 new_x = max(min_x, proposed_x)
@@ -532,11 +599,13 @@ class AssistantWindow(QMainWindow):
                     self.setGeometry(new_x, self.y(), new_width, self.height())
                 event.accept()
             elif self.drag_mode == "resize-right":
+                self._user_moved = True
                 max_w = (sg.right() - self.x()) if sg else 2500
                 w = max(350, min(max_w, pos.x()))
                 self.resize(w, self.height())
                 event.accept()
             elif self.drag_mode == "resize-bottom":
+                self._user_moved = True
                 max_h = (sg.bottom() - self.y()) if sg else 2500
                 h = max(500, min(max_h, pos.y()))
                 self.resize(self.width(), h)
@@ -566,7 +635,7 @@ class AssistantWindow(QMainWindow):
             self.show()
         self.raise_()
         self.activateWindow()
-        self._position_bottom_right()
+        self._ensure_within_screen()
 
     def toggle_visibility(self) -> None:
         """Toggles show / hide visibility of the floating assistant panel."""
@@ -575,18 +644,53 @@ class AssistantWindow(QMainWindow):
         else:
             self.bring_to_front()
 
+    def closeEvent(self, event: Any) -> None:
+        """Hides to the system tray on Alt+F4 unless an explicit quit was requested."""
+        if not self._force_quit:
+            event.ignore()
+            self.hide()
+            return
+        super().closeEvent(event)
+
+    def _stop_running_workers(self) -> None:
+        """Safely waits for any active background QThreads before application shutdown."""
+        for attr in ("status_worker", "ocr_worker", "sinhala_ocr_worker", "trans_worker", "ai_worker"):
+            worker = getattr(self, attr, None)
+            if worker and worker.isRunning():
+                worker.requestInterruption()
+                worker.wait(1500)
+
     def close_app_fully(self) -> None:
         """Gracefully releases background listeners and exits app application execution."""
+        self._force_quit = True
+        if self._win32_hotkey_registered:
+            try:
+                ctypes.windll.user32.UnregisterHotKey(int(self.winId()), 1)
+                app_inst = QCoreApplication.instance()
+                if app_inst and self._win32_hotkey_filter:
+                    app_inst.removeNativeEventFilter(self._win32_hotkey_filter)
+            except Exception:
+                pass
         try:
             keyboard.unhook_all()
         except Exception:
             pass
+        self.overlay_controller.close_all()
+        self._stop_running_workers()
+        if self.instance_server:
+            try:
+                self.instance_server.close()
+                QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+            except Exception:
+                pass
+        self.db.close()
         self.tray.hide()
         QApplication.quit()
 
     def append_system_log(self, text: str) -> None:
         """Prints a system notice/formatting cleanly inside the QTextEdit window."""
-        self.response_view.append(f"\n*System: {text}*\n")
+        self._chat_markdown_blocks.append(f"*System: {text}*")
+        self.response_view.setMarkdown("\n\n".join(self._chat_markdown_blocks))
         # Scroll cursor down
         scrollbar = self.response_view.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
@@ -596,16 +700,14 @@ class AssistantWindow(QMainWindow):
     # ---------------------------------------------------------
     def trigger_screenshot_mode(self) -> None:
         """Triggers fullscreen overlays across screens in order to grab selection coordinates."""
+        if self.overlay_controller.is_active():
+            return
         self.hide() # Temporarily hide window so it doesn't block capture selection
-        time.sleep(0.18) # Tiny delay to allow window close animation frames
-        self.overlay_controller.trigger_overlay()
+        QTimer.singleShot(180, self.overlay_controller.trigger_overlay)
 
     def _handle_screenshot_callback(self, image_path: str) -> None:
         """Executed on overlay crop drag release. Save path received."""
-        self.show()
-        self.raise_()
-        self.activateWindow()
-        self._position_bottom_right()
+        self.bring_to_front()
         
         # Load screenshot preview
         self.active_screenshot_path = image_path
@@ -631,6 +733,8 @@ class AssistantWindow(QMainWindow):
         self.tray.show_alert("Capture Success", "Screenshot grabbed. Processing with Ollama AI...")
         
         # Auto-initiate streaming AI interpretation prompt
+        self._chat_markdown_blocks.clear()
+        self.accumulated_ai_response = ""
         self.response_view.clear()
         self.send_ai_query(prompt_override="Analyze the captured screenshot and summarize its contents.")
 
@@ -657,6 +761,8 @@ class AssistantWindow(QMainWindow):
     # ---------------------------------------------------------
     def check_ollama_status(self) -> None:
         """Runs background check to ensure Ollama service and chosen model are accessible."""
+        if self.status_worker and self.status_worker.isRunning():
+            return
         self.status_worker = StatusWorker()
         self.status_worker.status_checked.connect(self._handle_status_update)
         self.status_worker.start()
@@ -665,7 +771,8 @@ class AssistantWindow(QMainWindow):
         """Applies status dots and text updates from worker checked status."""
         self.status_text.setText(status_msg)
         if is_online:
-            if "not pulled" in status_msg:
+            lowered = status_msg.lower()
+            if "not pulled" in lowered or "no compatible model" in lowered:
                 self.status_dot.setStyleSheet("background-color: #e67e22; border-radius: 5px;") # Orange warning
                 self.append_system_log(f"Warning: {status_msg}")
             else:
@@ -676,7 +783,7 @@ class AssistantWindow(QMainWindow):
 
     def run_ocr_on_screenshot(self) -> None:
         """Runs the background OcrWorker to parse the image text."""
-        if not self.active_screenshot_path:
+        if not self.active_screenshot_path or (self.ocr_worker and self.ocr_worker.isRunning()):
             return
             
         self.ocr_btn.setEnabled(False)
@@ -733,6 +840,7 @@ class AssistantWindow(QMainWindow):
             md_report += "\n"
             
         self.response_view.setMarkdown(md_report)
+        self._chat_markdown_blocks = [md_report]
         self.translate_btn.setEnabled(True)
         
         # Auto save OCR as assistant event in chat log
@@ -751,7 +859,7 @@ class AssistantWindow(QMainWindow):
 
     def run_sinhala_ocr_on_screenshot(self) -> None:
         """Runs the background SinhalaOcrWorker to transcribe Sinhala text via Ollama Vision."""
-        if not self.active_screenshot_path:
+        if not self.active_screenshot_path or (self.sinhala_ocr_worker and self.sinhala_ocr_worker.isRunning()):
             return
             
         self.sinhala_ocr_btn.setEnabled(False)
@@ -792,6 +900,7 @@ class AssistantWindow(QMainWindow):
         md_report += f"{result}\n"
         
         self.response_view.setMarkdown(md_report)
+        self._chat_markdown_blocks = [md_report]
         self.translate_btn.setEnabled(True)
         
         # Auto save OCR as assistant event in chat log
@@ -810,13 +919,15 @@ class AssistantWindow(QMainWindow):
 
     def run_translation(self) -> None:
         """Translates the extracted OCR text English <-> Sinhala and displays in response area."""
+        if self.trans_worker and self.trans_worker.isRunning():
+            return
         target_text = self.extracted_ocr_data.get("text", "").strip()
         if not target_text:
-            # Fallback to translate response view content
-            target_text = self.response_view.toPlainText().strip()
+            # Fallback to clean accumulated AI response without UI headers
+            target_text = self.accumulated_ai_response.strip()
             
         if not target_text:
-            self.append_system_log("Nothing to translate. Capture screen or wait for text.")
+            self.append_system_log("Nothing to translate. Run OCR or get an AI response first.")
             return
             
         self.progress_bar.setVisible(True)
@@ -843,7 +954,9 @@ class AssistantWindow(QMainWindow):
         self.translate_btn.setEnabled(True)
         
         self.response_view.clear()
-        self.response_view.setMarkdown(f"# Translated Text:\n{translated_result}")
+        trans_md = f"# Translated Text:\n{translated_result}"
+        self._chat_markdown_blocks = [trans_md]
+        self.response_view.setMarkdown(trans_md)
         
         # Persist translation in DB
         self.db.save_chat_message(
@@ -855,6 +968,8 @@ class AssistantWindow(QMainWindow):
 
     def send_ai_query(self, prompt_override: Optional[str] = None) -> None:
         """Prepares history and starts streaming background worker for AI inference."""
+        if self.ai_worker and self.ai_worker.isRunning():
+            return
         prompt = prompt_override or self.prompt_input.toPlainText().strip()
         if not prompt:
             return
@@ -863,9 +978,9 @@ class AssistantWindow(QMainWindow):
         self.send_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         
-        # Log user query in response log
+        # Log user query in markdown history
         if not prompt_override:
-            self.response_view.append(f"\n### You:\n{prompt}\n")
+            self._chat_markdown_blocks.append(f"### You:\n{prompt}")
             
         # 1. Fetch chat message histories
         chat_logs = self.db.get_chat_history(self.session_id)
@@ -878,18 +993,23 @@ class AssistantWindow(QMainWindow):
             screenshot_id=self.active_screenshot_id
         )
         
-        # Write response block placeholder
-        if not prompt_override:
-            self.response_view.append("### ScreenLens AI:\n")
+        # Render current history + streaming header placeholder
+        history_md = "\n\n".join(self._chat_markdown_blocks)
+        if history_md:
+            self.response_view.setMarkdown(f"{history_md}\n\n### ScreenLens AI:\n")
         else:
-            self.response_view.setPlainText("### ScreenLens AI:\n")
+            self.response_view.setMarkdown("### ScreenLens AI:\n")
+        scrollbar = self.response_view.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
             
-        self.current_response_index = len(self.response_view.toPlainText())
         self.accumulated_ai_response = ""
         
-        # 3. Spawn background AiWorker
-        # We only pass screenshot path if it's the very first request or auto-analysis request
-        img_path = self.active_screenshot_path if (prompt_override or len(chat_logs) == 0) else None
+        # 3. Spawn background AiWorker (retain active screenshot on follow-up questions)
+        img_path = (
+            self.active_screenshot_path
+            if (self.active_screenshot_path and os.path.exists(self.active_screenshot_path))
+            else None
+        )
         
         self.ai_worker = AiWorker(
             prompt=prompt,
@@ -923,12 +1043,11 @@ class AssistantWindow(QMainWindow):
             screenshot_id=self.active_screenshot_id
         )
         
-        # Format the whole text block safely as Markdown (headers, code highlights, bold text)
-        # We fetch full text accumulated, format and reset
-        full_text = self.response_view.toPlainText()
-        # QMarkdown updates are done on full logs or just render markdown
-        # To avoid breaking ongoing streaming visual formats, let's keep simple QMarkdown rendering
-        self.response_view.setMarkdown(full_text)
+        # Append complete response and render preserved Markdown cleanly
+        self._chat_markdown_blocks.append(f"### ScreenLens AI:\n{full_response}")
+        self.response_view.setMarkdown("\n\n".join(self._chat_markdown_blocks))
+        scrollbar = self.response_view.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
 
     def _handle_ai_error(self, error_msg: str) -> None:
         """Safely stops progress indicators and logs the error details in the conversation window."""
@@ -959,8 +1078,8 @@ class AssistantWindow(QMainWindow):
         """Searches google in default web browser using OCR text or response query."""
         query = self.extracted_ocr_data.get("text", "").strip()
         if not query:
-            # Fallback to selected prompt or response text
-            query = self.response_view.toPlainText().strip()
+            # Fallback to accumulated AI response without UI headers
+            query = self.accumulated_ai_response.strip()
             # Trim query for search efficiency if too large
             if len(query) > 250:
                 query = query[:250] + "..."
@@ -982,6 +1101,13 @@ class AssistantWindow(QMainWindow):
         )
         if confirm == QMessageBox.StandardButton.Yes:
             self.db.clear_history()
+            for png_file in glob.glob(os.path.join(SCREENSHOTS_DIR, "*.png")):
+                try:
+                    os.remove(png_file)
+                except Exception:
+                    pass
+            self._chat_markdown_blocks.clear()
+            self.accumulated_ai_response = ""
             self.clear_screenshot_preview()
             self.response_view.clear()
             self.session_id = f"sess_{int(time.time())}"
@@ -1002,6 +1128,7 @@ def main() -> None:
     # Single-instance IPC listener so subsequent clicks restore the active window
     QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
     instance_server = QLocalServer(app)
+    window.instance_server = instance_server
 
     def _on_new_instance_connection() -> None:
         while instance_server.hasPendingConnections():

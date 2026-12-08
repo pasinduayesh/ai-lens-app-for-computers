@@ -19,7 +19,7 @@ if %errorlevel% neq 0 (
     echo INSTRUCTIONS:
     echo 1. Install Ollama from the downloaded OllamaSetup.exe.
     echo 2. Once installed, run this batch file again to automatically
-    echo    download the "gemma4:31b-cloud" model.
+    echo    download the "gemma3" local Vision AI model.
     echo ------------------------------------------------------------
     echo.
     pause
@@ -28,15 +28,15 @@ if %errorlevel% neq 0 (
 
 :: 2. Ollama is found - pull the model
 echo [*] Ollama is installed!
-echo [*] Pulling AI model: gemma4:31b-cloud...
+echo [*] Pulling local Vision AI model: gemma3...
 echo (Depending on your internet speed, this may take a few minutes...)
 echo.
 
-ollama run gemma4:31b-cloud
+ollama pull gemma3
 
 echo.
 echo ============================================================
-echo   [SUCCESS] Ollama and gemma4:31b-cloud are ready!
+echo   [SUCCESS] Ollama and gemma3 are ready!
 echo ============================================================
 echo.
 echo ScreenLens AI is now fully equipped for:
